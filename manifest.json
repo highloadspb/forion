@@ -1,0 +1,11 @@
+{
+  "domain": "forion",
+  "name": "Forion (Bolid C2000-PP v3.01)",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": [],
+  "documentation": "https://bolid.ru",
+  "iot_class": "local_polling",
+  "requirements": ["pymodbus>=3.6.0"],
+  "version": "1.0.0"
+}
