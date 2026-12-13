@@ -15,33 +15,106 @@ from .const import (
     STATE_NAMES,
     EVENT_PRIORITY,
     DISARMED_STATES,
-    TECHNO_THRESHOLD_NUM,
-    TECHNO_THRESHOLD_LABEL,
     ADC_PROFILE_NONE,
     ADC_PROFILE_RESISTANCE,
     ADC_PROFILE_TECHNO,
     ADC_PROFILE_DIP34,
+    ADC_PROFILE_IPR,
+    ADC_PROFILE_UDP,
     ADC_PROFILE_VOLTAGE,
     ADC_PROFILE_TEMP,
     ADC_PROFILE_HUMIDITY,
 )
 
 PART_DEBOUNCE_SEC = 1.5
+NO_ADC_PROFILES = {ADC_PROFILE_NONE, ADC_PROFILE_IPR, ADC_PROFILE_UDP}
+ARMED_OR_ACTIVE_CODES = {10, 23, 24, 35, 72, 78, 80, 83, 111, 158}
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
     coordinator = hass.data[DOMAIN][entry.entry_id]
-    entities = [ForionLastEventSensor(coordinator, entry.entry_id)]
+    entities = [
+        ForionLastEventSensor(coordinator, entry.entry_id),
+        ForionDustAvgSensor(coordinator, entry.entry_id),
+        ForionDustMaxSensor(coordinator, entry.entry_id),
+        ForionArmedPercentSensor(coordinator, entry.entry_id),
+    ]
     for part_modbus, part_orion in sorted(coordinator.parts_map.items()):
         entities.append(ForionPartStatusSensor(coordinator, entry.entry_id, part_modbus, part_orion))
     for n_sh in sorted(coordinator.zones_meta.keys()):
         entities.append(ForionZoneStatusSensor(coordinator, entry.entry_id, n_sh))
         profile = coordinator.zone_profiles.get(n_sh, ADC_PROFILE_NONE)
-        if profile == ADC_PROFILE_TECHNO:
-            entities.append(ForionZoneTechnoThresholdSensor(coordinator, entry.entry_id, n_sh))
-        if profile != ADC_PROFILE_NONE:
+        if profile not in NO_ADC_PROFILES:
             entities.append(ForionZoneAdcSensor(coordinator, entry.entry_id, n_sh, profile))
     async_add_entities(entities)
+
+
+class ForionDustAvgSensor(CoordinatorEntity, SensorEntity):
+    """Средняя запылённость ДИП-34А по объекту (%)."""
+
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_icon = "mdi:blur"
+
+    def __init__(self, coordinator, entry_id: str):
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{entry_id}_dust_avg"
+        self._attr_name = f"{coordinator.name} Запылённость (средняя)"
+        self._attr_device_info = coordinator.device_info
+
+    @property
+    def native_value(self) -> int | None:
+        adc = (self.coordinator.data or {}).get("adc", {})
+        vals = [
+            v for n_sh, v in adc.items()
+            if v is not None and self.coordinator.zone_profiles.get(n_sh) == ADC_PROFILE_DIP34
+        ]
+        return int(round(sum(vals) / len(vals))) if vals else None
+
+
+class ForionDustMaxSensor(CoordinatorEntity, SensorEntity):
+    """Максимальная запылённость ДИП-34А по объекту (%)."""
+
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_icon = "mdi:alert-decagram-outline"
+
+    def __init__(self, coordinator, entry_id: str):
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{entry_id}_dust_max"
+        self._attr_name = f"{coordinator.name} Запылённость (максимум)"
+        self._attr_device_info = coordinator.device_info
+
+    @property
+    def native_value(self) -> int | None:
+        adc = (self.coordinator.data or {}).get("adc", {})
+        vals = [
+            v for n_sh, v in adc.items()
+            if v is not None and self.coordinator.zone_profiles.get(n_sh) == ADC_PROFILE_DIP34
+        ]
+        return int(max(vals)) if vals else None
+
+
+class ForionArmedPercentSensor(CoordinatorEntity, SensorEntity):
+    """Процент взятых под охрану / включённых датчиков по объекту (%)."""
+
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_icon = "mdi:shield-check"
+
+    def __init__(self, coordinator, entry_id: str):
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{entry_id}_armed_percent"
+        self._attr_name = f"{coordinator.name} Взято под охрану"
+        self._attr_device_info = coordinator.device_info
+
+    @property
+    def native_value(self) -> int:
+        zones = (self.coordinator.data or {}).get("zones", {})
+        valid = [code for code in zones.values() if code not in (0, 251)]
+        if not valid:
+            return 0
+        armed = sum(1 for code in valid if code in ARMED_OR_ACTIVE_CODES)
+        return int(round(armed * 100 / len(valid)))
 
 
 class ForionPartStatusSensor(CoordinatorEntity, SensorEntity):
@@ -79,7 +152,7 @@ class ForionPartStatusSensor(CoordinatorEntity, SensorEntity):
         if EVENT_PRIORITY.get(best_code, 254) < 50:
             return STATE_NAMES.get(best_code, f"Код {best_code}"), True
 
-        has_armed = any(s in (23, 24) for s in states)
+        has_armed = any(s in ARMED_OR_ACTIVE_CODES for s in states)
         has_disarmed_or_off = any(s in DISARMED_STATES for s in states)
 
         if has_armed and has_disarmed_or_off:
@@ -88,7 +161,7 @@ class ForionPartStatusSensor(CoordinatorEntity, SensorEntity):
             return "Отключен", False
         if all(s in DISARMED_STATES for s in states):
             return "Снят", False
-        if all(s == 24 for s in states):
+        if all(s in ARMED_OR_ACTIVE_CODES for s in states):
             return "Взят", False
 
         return STATE_NAMES.get(best_code, f"Код {best_code}"), False
@@ -117,32 +190,6 @@ class ForionPartStatusSensor(CoordinatorEntity, SensorEntity):
             self._pending_state = None
 
         return self._stable_state
-class ForionZoneTechnoThresholdSensor(CoordinatorEntity, SensorEntity):
-    """Текущий порог (1..4) программируемого технологического ШС."""
-
-    _attr_icon = "mdi:stairs"
-
-    def __init__(self, coordinator, entry_id: str, n_sh: int):
-        super().__init__(coordinator)
-        self._n_sh = n_sh
-        self._attr_unique_id = f"{entry_id}_zone_threshold_{n_sh}"
-        self._attr_name = f"{coordinator.name} Зона {n_sh} Порог"
-        self._attr_device_info = coordinator.device_info
-
-    @property
-    def native_value(self):
-        data = self.coordinator.data or {}
-        code = data.get("zones", {}).get(self._n_sh, 0)
-        return TECHNO_THRESHOLD_LABEL.get(code, STATE_NAMES.get(code, f"Код {code}"))
-
-    @property
-    def extra_state_attributes(self):
-        data = self.coordinator.data or {}
-        code = data.get("zones", {}).get(self._n_sh, 0)
-        return {
-            "threshold_num": TECHNO_THRESHOLD_NUM.get(code, 0),
-            "raw_code": code,
-        }
 
 
 class ForionZoneAdcSensor(CoordinatorEntity, SensorEntity):
@@ -181,65 +228,30 @@ class ForionZoneAdcSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def native_value(self):
-        data = self.coordinator.data or {}
-        return data.get("adc", {}).get(self._n_sh)
+        return (self.coordinator.data or {}).get("adc", {}).get(self._n_sh)
 
 
 class ForionZoneStatusSensor(CoordinatorEntity, SensorEntity):
-    """Текстовый статус зоны с атрибутами АЦП."""
+    """Текстовый статус зоны (только статические метаданные, без дублирования АЦП)."""
 
     def __init__(self, coordinator, entry_id: str, n_sh: int):
         super().__init__(coordinator)
         self._n_sh = n_sh
+        meta = coordinator.zones_meta.get(n_sh, {})
         self._attr_unique_id = f"{entry_id}_zone_status_{n_sh}"
         self._attr_name = f"{coordinator.name} Зона {n_sh} Статус"
         self._attr_device_info = coordinator.device_info
-
-    @property
-    def native_value(self):
-        data = self.coordinator.data or {}
-        code = data.get("zones", {}).get(self._n_sh, 0)
-        return STATE_NAMES.get(code, f"Код {code}")
-
-    @property
-    def extra_state_attributes(self):
-        data = self.coordinator.data or {}
-        zones = data.get("zones", {})
-        meta = self.coordinator.zones_meta.get(self._n_sh, {})
-        code = zones.get(self._n_sh, 0)
-        profile = self.coordinator.zone_profiles.get(self._n_sh, ADC_PROFILE_NONE)
-        adc_val = data.get("adc", {}).get(self._n_sh)
-
-        unit = ""
-        title = ""
-        if profile == ADC_PROFILE_DIP34:
-            title = "Запылённость (ДИП-34А)"
-            unit = "%"
-        elif profile in (ADC_PROFILE_RESISTANCE, ADC_PROFILE_TECHNO):
-            title = "Сопротивление ШС"
-            unit = "кОм"
-        elif profile == ADC_PROFILE_VOLTAGE:
-            title = "Напряжение"
-            unit = "В"
-        elif profile == ADC_PROFILE_TEMP:
-            title = "Температура"
-            unit = "°C"
-        elif profile == ADC_PROFILE_HUMIDITY:
-            title = "Влажность"
-            unit = "%"
-
-        adc_text = f"{title}: {adc_val} {unit}".strip() if (title and adc_val is not None) else None
-
-        return {
-            "zone_modbus": self._n_sh,
+        self._attr_extra_state_attributes = {
+            "zone_modbus": n_sh,
             "orion_device": meta.get("dev"),
             "orion_zone": meta.get("num"),
             "part_modbus": meta.get("part"),
-            "raw_code": code,
-            "adc_value": adc_val,
-            "adc_unit": unit or None,
-            "adc_text": adc_text,
         }
+
+    @property
+    def native_value(self):
+        code = (self.coordinator.data or {}).get("zones", {}).get(self._n_sh, 0)
+        return STATE_NAMES.get(code, f"Код {code}")
 
 
 class ForionLastEventSensor(CoordinatorEntity, SensorEntity):
@@ -253,5 +265,4 @@ class ForionLastEventSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def native_value(self):
-        data = self.coordinator.data or {}
-        return data.get("last_event")
+        return (self.coordinator.data or {}).get("last_event")

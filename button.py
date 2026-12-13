@@ -3,8 +3,6 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import (
     DOMAIN,
     CMD_ARM,
-    CMD_DISARM,
-    CMD_CONTROL_ON,
     CMD_CONTROL_OFF,
 )
 
@@ -16,8 +14,6 @@ async def async_setup_entry(hass, entry, async_add_entities):
     for part_modbus, part_orion in sorted(coordinator.parts_map.items()):
         entities.extend([
             ForionPartCmdButton(coordinator, entry.entry_id, part_modbus, part_orion, CMD_ARM, "Взять", "mdi:shield-check"),
-            ForionPartCmdButton(coordinator, entry.entry_id, part_modbus, part_orion, CMD_DISARM, "Снять", "mdi:shield-off"),
-            ForionPartCmdButton(coordinator, entry.entry_id, part_modbus, part_orion, CMD_CONTROL_ON, "Включить", "mdi:check-circle-outline"),
             ForionPartCmdButton(coordinator, entry.entry_id, part_modbus, part_orion, CMD_CONTROL_OFF, "Отключить", "mdi:cancel"),
             ForionPartResetButton(coordinator, entry.entry_id, part_modbus, part_orion),
         ])
@@ -25,8 +21,6 @@ async def async_setup_entry(hass, entry, async_add_entities):
     for n_sh in sorted(coordinator.zones_meta.keys()):
         entities.extend([
             ForionZoneCmdButton(coordinator, entry.entry_id, n_sh, CMD_ARM, "Взять", "mdi:shield-check"),
-            ForionZoneCmdButton(coordinator, entry.entry_id, n_sh, CMD_DISARM, "Снять", "mdi:shield-off"),
-            ForionZoneCmdButton(coordinator, entry.entry_id, n_sh, CMD_CONTROL_ON, "Включить", "mdi:check-circle-outline"),
             ForionZoneCmdButton(coordinator, entry.entry_id, n_sh, CMD_CONTROL_OFF, "Отключить", "mdi:cancel"),
             ForionZoneResetButton(coordinator, entry.entry_id, n_sh),
         ])
@@ -43,7 +37,7 @@ def _part_label(part_orion: int, part_modbus: int) -> str:
 
 
 class ForionPartCmdButton(CoordinatorEntity, ButtonEntity):
-    """Безусловная команда разделу (проходит по всем входящим зонам как в Орионе)."""
+    """Безусловная команда разделу (Взять / Отключить)."""
 
     def __init__(self, coordinator, entry_id: str, part_modbus: int, part_orion: int, cmd: int, title: str, icon: str):
         super().__init__(coordinator)
@@ -59,7 +53,7 @@ class ForionPartCmdButton(CoordinatorEntity, ButtonEntity):
 
 
 class ForionPartResetButton(CoordinatorEntity, ButtonEntity):
-    """Сброс тревоги по всем зонам раздела."""
+    """Сброс тревоги раздела (Отключить -> Взять)."""
 
     _attr_icon = "mdi:alarm-light-off"
 
@@ -75,7 +69,9 @@ class ForionPartResetButton(CoordinatorEntity, ButtonEntity):
 
 
 class ForionZoneCmdButton(CoordinatorEntity, ButtonEntity):
-    """Безусловная команда отдельной зоне."""
+    """Безусловная команда отдельной зоне (Взять / Отключить)."""
+
+    _attr_entity_registry_enabled_default = False
 
     def __init__(self, coordinator, entry_id: str, n_sh: int, cmd: int, title: str, icon: str):
         super().__init__(coordinator)
@@ -91,9 +87,10 @@ class ForionZoneCmdButton(CoordinatorEntity, ButtonEntity):
 
 
 class ForionZoneResetButton(CoordinatorEntity, ButtonEntity):
-    """Сброс тревоги по отдельной зоне."""
+    """Сброс тревоги отдельной зоны (Отключить -> Взять)."""
 
     _attr_icon = "mdi:fire-off"
+    _attr_entity_registry_enabled_default = False
 
     def __init__(self, coordinator, entry_id: str, n_sh: int):
         super().__init__(coordinator)

@@ -4,63 +4,15 @@ from .const import (
     DOMAIN,
     FIRE_AND_ALARM_CODES,
     TECHNO_VIOLATION_CODES,
+    TECHNO_THRESHOLD_NUM,
     FAULT_CODES,
-    STATE_NAMES,
-    ADC_PROFILE_NONE,
-    ADC_PROFILE_RESISTANCE,
     ADC_PROFILE_TECHNO,
-    ADC_PROFILE_DIP34,
-    ADC_PROFILE_VOLTAGE,
-    ADC_PROFILE_TEMP,
-    ADC_PROFILE_HUMIDITY,
 )
-
-
-def _build_zone_adc_attrs(coordinator, n_sh: int) -> dict:
-    """Формирует атрибуты АЦП с понятной подписью типа (Запылённость ДИП-34А, кОм, В и т.д.)."""
-    zones = coordinator.data.get("zones", {})
-    meta = coordinator.zones_meta.get(n_sh, {})
-    code = zones.get(n_sh, 0)
-    profile = coordinator.zone_profiles.get(n_sh, ADC_PROFILE_NONE)
-    adc_val = coordinator.data.get("adc", {}).get(n_sh)
-
-    unit = ""
-    title = ""
-    if profile == ADC_PROFILE_DIP34:
-        title = "Запылённость (ДИП-34А)"
-        unit = "%"
-    elif profile in (ADC_PROFILE_RESISTANCE, ADC_PROFILE_TECHNO):
-        title = "Сопротивление ШС"
-        unit = "кОм"
-    elif profile == ADC_PROFILE_VOLTAGE:
-        title = "Напряжение"
-        unit = "В"
-    elif profile == ADC_PROFILE_TEMP:
-        title = "Температура"
-        unit = "°C"
-    elif profile == ADC_PROFILE_HUMIDITY:
-        title = "Влажность"
-        unit = "%"
-
-    adc_text = f"{title}: {adc_val} {unit}".strip() if (title and adc_val is not None) else None
-
-    return {
-        "zone_modbus": n_sh,
-        "orion_device": meta.get("dev"),
-        "orion_zone": meta.get("num"),
-        "part_modbus": meta.get("part"),
-        "zone_type": meta.get("type"),
-        "raw_code": code,
-        "status_text": STATE_NAMES.get(code, f"Код {code}"),
-        "adc_value": adc_val,
-        "adc_unit": unit or None,
-        "adc_text": adc_text,
-    }
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
     coordinator = hass.data[DOMAIN][entry.entry_id]
-    entities = []
+    entities = [ForionObjectFaultSensor(coordinator, entry.entry_id)]
     for n_sh in sorted(coordinator.zones_meta.keys()):
         profile = coordinator.zone_profiles.get(n_sh, "")
         if profile == ADC_PROFILE_TECHNO:
@@ -69,6 +21,23 @@ async def async_setup_entry(hass, entry, async_add_entities):
             entities.append(ForionZoneFireSensor(coordinator, entry.entry_id, n_sh))
         entities.append(ForionZoneFaultSensor(coordinator, entry.entry_id, n_sh))
     async_add_entities(entities)
+
+
+class ForionObjectFaultSensor(CoordinatorEntity, BinarySensorEntity):
+    """Сводный датчик наличия любых неисправностей по объекту."""
+
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+
+    def __init__(self, coordinator, entry_id: str):
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{entry_id}_object_fault"
+        self._attr_name = f"{coordinator.name} Неисправности"
+        self._attr_device_info = coordinator.device_info
+
+    @property
+    def is_on(self) -> bool:
+        zones = (self.coordinator.data or {}).get("zones", {})
+        return any(code in FAULT_CODES for code in zones.values())
 
 
 class ForionZoneFireSensor(CoordinatorEntity, BinarySensorEntity):
@@ -86,18 +55,14 @@ class ForionZoneFireSensor(CoordinatorEntity, BinarySensorEntity):
 
     @property
     def is_on(self) -> bool | None:
-        zones = self.coordinator.data.get("zones", {})
+        zones = (self.coordinator.data or {}).get("zones", {})
         if self._n_sh not in zones:
             return None
         return zones[self._n_sh] in FIRE_AND_ALARM_CODES
 
-    @property
-    def extra_state_attributes(self):
-        return _build_zone_adc_attrs(self.coordinator, self._n_sh)
-
 
 class ForionZoneTechnoSensor(CoordinatorEntity, BinarySensorEntity):
-    """Датчик технологического ШС: В норме (35) / Нарушен (36, 38, 119)."""
+    """Датчик технологического ШС: В норме / Нарушен."""
 
     _attr_icon = "mdi:state-machine"
 
@@ -111,18 +76,19 @@ class ForionZoneTechnoSensor(CoordinatorEntity, BinarySensorEntity):
 
     @property
     def is_on(self) -> bool | None:
-        zones = self.coordinator.data.get("zones", {})
+        zones = (self.coordinator.data or {}).get("zones", {})
         if self._n_sh not in zones:
             return None
         return zones[self._n_sh] in TECHNO_VIOLATION_CODES
 
     @property
     def extra_state_attributes(self):
-        return _build_zone_adc_attrs(self.coordinator, self._n_sh)
+        code = (self.coordinator.data or {}).get("zones", {}).get(self._n_sh, 0)
+        return {"threshold_num": TECHNO_THRESHOLD_NUM.get(code, 0)}
 
 
 class ForionZoneFaultSensor(CoordinatorEntity, BinarySensorEntity):
-    """Датчик неисправности зоны (обрыв, КЗ, потеря связи, обслуживание)."""
+    """Датчик неисправности зоны."""
 
     _attr_device_class = BinarySensorDeviceClass.PROBLEM
 
@@ -136,11 +102,7 @@ class ForionZoneFaultSensor(CoordinatorEntity, BinarySensorEntity):
 
     @property
     def is_on(self) -> bool | None:
-        zones = self.coordinator.data.get("zones", {})
+        zones = (self.coordinator.data or {}).get("zones", {})
         if self._n_sh not in zones:
             return None
         return zones[self._n_sh] in FAULT_CODES
-
-    @property
-    def extra_state_attributes(self):
-        return _build_zone_adc_attrs(self.coordinator, self._n_sh)

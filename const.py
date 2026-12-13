@@ -20,6 +20,8 @@ ADC_PROFILE_NONE = "none"
 ADC_PROFILE_RESISTANCE = "resistance"
 ADC_PROFILE_TECHNO = "techno"
 ADC_PROFILE_DIP34 = "dip34"
+ADC_PROFILE_IPR = "ipr"
+ADC_PROFILE_UDP = "udp"
 ADC_PROFILE_VOLTAGE = "voltage"
 ADC_PROFILE_TEMP = "temperature"
 ADC_PROFILE_HUMIDITY = "humidity"
@@ -29,6 +31,8 @@ ADC_PROFILES_LABELS = {
     ADC_PROFILE_RESISTANCE: "Аналоговый пожарный ШС (сопротивление, кОм = АЦП / 10)",
     ADC_PROFILE_TECHNO: "Технологический ШС (4 порога + кОм = АЦП / 10, без Пожара)",
     ADC_PROFILE_DIP34: "ДИП-34А (запылённость, %)",
+    ADC_PROFILE_IPR: "ИПР-513-3АМ / адресный ручной извещатель (без АЦП, взятие 24)",
+    ADC_PROFILE_UDP: "УДП-513-3АМ (устройство дистанционного пуска, без АЦП, включение 111)",
     ADC_PROFILE_VOLTAGE: "РИП-12/24-RS (напряжение, В)",
     ADC_PROFILE_TEMP: "Термодатчик (температура, °C)",
     ADC_PROFILE_HUMIDITY: "Датчик влажности (влажность, %)",
@@ -49,13 +53,13 @@ OFFSET_ADC = 30000
 OFFSET_ZONES = 40000
 OFFSET_PARTS = 44096
 
-CMD_ARM = 24
-CMD_DISARM = 109
-CMD_CONTROL_ON = 111
-CMD_CONTROL_OFF = 112
+# Рабочие команды управления зонами через регистры 40000+ С2000-ПП
+CMD_ARM = 24            # Взять (обычные пожарные/охранные ШС и ИПР)
+CMD_CONTROL_ON = 111    # Включить (УДП-513АМ и технологические ШС)
+CMD_CONTROL_OFF = 112   # Отключить
 
 FIRE_AND_ALARM_CODES = {
-    3, 18, 27, 37, 40, 43, 44, 48, 58, 79,
+    3, 9, 18, 27, 37, 40, 43, 44, 48, 58, 79,
     118, 137, 139, 141, 144, 145, 146, 147,
     150, 159, 161, 162, 216, 229, 230,
 }
@@ -284,6 +288,7 @@ EVENT_NAMES = {
     254: "Отметка даты",
     255: "Отметка времени",
 }
+
 STATE_NAMES = {
     **EVENT_NAMES,
     1: "Норма сети 220 В",

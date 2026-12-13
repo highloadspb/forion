@@ -28,6 +28,8 @@ from .const import (
     ADC_PROFILE_RESISTANCE,
     ADC_PROFILE_TECHNO,
     ADC_PROFILE_DIP34,
+    ADC_PROFILE_IPR,
+    ADC_PROFILE_UDP,
     ADC_PROFILE_VOLTAGE,
     ADC_PROFILE_TEMP,
     ADC_PROFILE_HUMIDITY,
@@ -45,7 +47,6 @@ from .const import (
     EVENT_NAMES,
     EVENT_PRIORITY,
     CMD_ARM,
-    CMD_DISARM,
     CMD_CONTROL_ON,
     CMD_CONTROL_OFF,
 )
@@ -54,10 +55,32 @@ _LOGGER = logging.getLogger(__name__)
 logging.getLogger("pymodbus").setLevel(logging.CRITICAL)
 
 STEP_DELAY = 0.03
+CMD_PACING_DELAY = 0.45   # Пауза между командами в С2000-ПП, чтобы не переполнять очередь RS-485
+ADC_POLL_INTERVAL = 600.0
+FULL_SYNC_INTERVAL = 300.0
+RESET_PAUSE_SEC = 1.5
+
+NO_ADC_PROFILES = {ADC_PROFILE_NONE, ADC_PROFILE_IPR, ADC_PROFILE_UDP}
+
+
+def _group_contiguous(numbers: list[int], max_gap: int = 8, max_span: int = 64) -> list[tuple[int, int]]:
+    if not numbers:
+        return []
+    sorted_nums = sorted(set(numbers))
+    ranges: list[tuple[int, int]] = []
+    start = prev = sorted_nums[0]
+    for n in sorted_nums[1:]:
+        if (n - prev) <= max_gap and (n - start + 1) <= max_span:
+            prev = n
+        else:
+            ranges.append((start, prev - start + 1))
+            start = prev = n
+    ranges.append((start, prev - start + 1))
+    return ranges
 
 
 class ForionCoordinator(DataUpdateCoordinator):
-    """Лёгкий неблокирующий координатор С2000-ПП с антиспамом журнала и защитой от пропусков."""
+    """Оптимизированный координатор С2000-ПП с защитой очереди команд RS-485."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry):
         config = dict(entry.data)
@@ -81,7 +104,7 @@ class ForionCoordinator(DataUpdateCoordinator):
         self.parts_zones: dict[int, list[int]] = {
             int(k): [int(z) for z in v] for k, v in cnu.get("parts_zones", {}).items()
         }
-        self.relays_list: list[int] = [int(x) for x in cnu.get("relays", ())]
+        self.relays_list: list[int] = sorted(int(x) for x in cnu.get("relays", ()))
 
         raw_profiles = {
             **config.get(CONF_ZONE_PROFILES, {}),
@@ -93,8 +116,11 @@ class ForionCoordinator(DataUpdateCoordinator):
             self.zone_profiles[n_sh] = raw_profiles.get(str(n_sh), default_p)
 
         self.adc_zones: list[int] = sorted(
-            n_sh for n_sh, prof in self.zone_profiles.items() if prof != ADC_PROFILE_NONE
+            n_sh for n_sh, prof in self.zone_profiles.items() if prof not in NO_ADC_PROFILES
         )
+
+        self._zone_ranges = _group_contiguous(list(self.zones_meta.keys()))
+        self._relay_ranges = _group_contiguous(self.relays_list, max_gap=16, max_span=128)
 
         self._is_serial = config[CONF_CONN_TYPE] == CONN_SERIAL
         self._conn_target = (
@@ -140,8 +166,10 @@ class ForionCoordinator(DataUpdateCoordinator):
         self._last_event: str = "Ожидание событий"
 
         self._adc_poll_cursor = 0
+        self._adc_cycle_done_at = 0.0
         self._last_full_sync = 0.0
         self._logbook_dedup: dict[str, float] = {}
+
     @property
     def device_info(self) -> DeviceInfo:
         ver_str = f"v{self.device_ver / 100:.2f}" if self.device_ver else "v3.01"
@@ -162,22 +190,21 @@ class ForionCoordinator(DataUpdateCoordinator):
 
         if profile in (ADC_PROFILE_RESISTANCE, ADC_PROFILE_TECHNO):
             val = hi_byte if low_byte == 0 and raw > 255 else raw
-            return round(val / 10.0, 2)
+            return round(val / 10.0, 1)
 
         if profile == ADC_PROFILE_DIP34:
-            if low_byte == 0:
-                return hi_byte
-            return round(raw / 256.0, 1)
+            val = hi_byte if low_byte == 0 else (raw / 256.0)
+            return int(round(val))
 
         if profile in (ADC_PROFILE_VOLTAGE, ADC_PROFILE_HUMIDITY):
             if low_byte == 0:
                 return hi_byte
-            return round(raw / 256.0, 2)
+            return round(raw / 256.0, 1)
 
         if profile == ADC_PROFILE_TEMP:
             if low_byte == 0:
                 return hi_byte - 256 if hi_byte >= 128 else hi_byte
-            return round(signed_16 / 256.0, 2)
+            return round(signed_16 / 256.0, 1)
 
         return raw
 
@@ -237,6 +264,7 @@ class ForionCoordinator(DataUpdateCoordinator):
                 return not res.isError() and not isinstance(res, ExceptionResponse)
             except Exception:
                 return False
+
     async def _read_single_adc(self, n_sh: int):
         sh_type = self.zones_meta.get(n_sh, {}).get("type", 0)
         if self.auto_adc and sh_type == 6:
@@ -247,7 +275,7 @@ class ForionCoordinator(DataUpdateCoordinator):
                     self._adc[n_sh] = val
         else:
             if await self._write_holding(REG_SET_ADC_ZONE, n_sh):
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.4)
                 a_reg = await self._read_holding(REG_GET_ADC_VAL, 1)
                 if a_reg:
                     raw = next(iter(a_reg))
@@ -258,17 +286,39 @@ class ForionCoordinator(DataUpdateCoordinator):
                         self._adc[n_sh] = val
 
     async def _poll_zones_and_relays(self):
-        for n_sh in sorted(self.zones_meta.keys()):
-            z_reg = await self._read_holding(OFFSET_ZONES + n_sh - 1, 1)
-            if z_reg:
-                decoded = self._decode_zone_reg(next(iter(z_reg)))
-                if decoded not in (0, 251):
-                    self._zones[n_sh] = decoded
+        for start_sh, count in self._zone_ranges:
+            regs = await self._read_holding(OFFSET_ZONES + start_sh - 1, count)
+            if regs and len(regs) >= count:
+                for offset, raw in enumerate(regs):
+                    n_sh = start_sh + offset
+                    if n_sh in self.zones_meta:
+                        decoded = self._decode_zone_reg(raw)
+                        if decoded not in (0, 251):
+                            self._zones[n_sh] = decoded
+            else:
+                for offset in range(count):
+                    n_sh = start_sh + offset
+                    if n_sh in self.zones_meta:
+                        z_reg = await self._read_holding(OFFSET_ZONES + n_sh - 1, 1)
+                        if z_reg:
+                            decoded = self._decode_zone_reg(next(iter(z_reg)))
+                            if decoded not in (0, 251):
+                                self._zones[n_sh] = decoded
 
-        for n_rl in sorted(self.relays_list):
-            r_bit = await self._read_coils(OFFSET_RELAYS + n_rl - 1, 1)
-            if r_bit:
-                self._relays[n_rl] = bool(next(iter(r_bit)))
+        for start_rl, count in self._relay_ranges:
+            bits = await self._read_coils(OFFSET_RELAYS + start_rl - 1, count)
+            if bits and len(bits) >= count:
+                for offset, state in enumerate(bits):
+                    n_rl = start_rl + offset
+                    if n_rl in self._relays:
+                        self._relays[n_rl] = bool(state)
+            else:
+                for offset in range(count):
+                    n_rl = start_rl + offset
+                    if n_rl in self._relays:
+                        r_bit = await self._read_coils(OFFSET_RELAYS + n_rl - 1, 1)
+                        if r_bit:
+                            self._relays[n_rl] = bool(next(iter(r_bit)))
 
     async def _handshake_and_sync(self):
         dev_type, dev_ver = 0, 0
@@ -293,9 +343,20 @@ class ForionCoordinator(DataUpdateCoordinator):
             self.half_max_len_events = max(2, last_val >> 1)
 
         await self._poll_zones_and_relays()
-        self._last_full_sync = asyncio.get_running_loop().time()
+        now = asyncio.get_running_loop().time()
+        self._last_full_sync = now
+        self._adc_cycle_done_at = 0.0
         self._connected_pp = True
         self._fail_streak = 0
+
+    def _build_snapshot(self) -> dict:
+        return {
+            "zones": dict(self._zones),
+            "adc": dict(self._adc),
+            "parts": dict(self._parts),
+            "relays": dict(self._relays),
+            "last_event": self._last_event,
+        }
 
     async def _async_update_data(self):
         if self._busy_command and self.data:
@@ -331,29 +392,28 @@ class ForionCoordinator(DataUpdateCoordinator):
             if event_count > 0:
                 await self._process_events(min(event_count, 5))
 
-            if self.adc_zones:
-                n_sh = self.adc_zones[self._adc_poll_cursor % len(self.adc_zones)]
-                self._adc_poll_cursor += 1
-                await self._read_single_adc(n_sh)
-
             now = asyncio.get_running_loop().time()
-            if (now - self._last_full_sync) >= 30.0:
+
+            if self.adc_zones and (now - self._adc_cycle_done_at) >= ADC_POLL_INTERVAL:
+                n_sh = self.adc_zones[self._adc_poll_cursor]
+                await self._read_single_adc(n_sh)
+                self._adc_poll_cursor += 1
+                if self._adc_poll_cursor >= len(self.adc_zones):
+                    self._adc_poll_cursor = 0
+                    self._adc_cycle_done_at = now
+
+            if (now - self._last_full_sync) >= FULL_SYNC_INTERVAL:
                 self._last_full_sync = now
                 await self._poll_zones_and_relays()
 
-            return {
-                "zones": dict(self._zones),
-                "adc": dict(self._adc),
-                "parts": dict(self._parts),
-                "relays": dict(self._relays),
-                "last_event": self._last_event,
-            }
+            return self._build_snapshot()
         except UpdateFailed:
             raise
         except Exception as err:
             self._connected_pp = False
             self.client.close()
             raise UpdateFailed(f"Сбой связи с {self.name}: {err}") from err
+
     def _resolve_modbus_part(self, raw_part: int) -> int | None:
         if raw_part == 0:
             return None
@@ -364,11 +424,11 @@ class ForionCoordinator(DataUpdateCoordinator):
                 return modbus_idx
         return None
 
-    async def _write_with_retry(self, address: int, value: int, attempts: int = 8) -> bool:
+    async def _write_with_retry(self, address: int, value: int, attempts: int = 6) -> bool:
         for _ in range(attempts):
             if await self._write_holding(address, value):
                 return True
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.25)
         return False
 
     async def _process_events(self, max_batch: int):
@@ -426,142 +486,156 @@ class ForionCoordinator(DataUpdateCoordinator):
 
             if part_modbus is not None:
                 self._parts[part_modbus] = event_code
-                if event_code in (109, 242):
+                if event_code in (24, 241):
                     for z in self.parts_zones.get(part_modbus, ()):
-                        self._zones[z] = CMD_DISARM
-                elif event_code in (24, 241):
+                        if self.zone_profiles.get(z) not in (ADC_PROFILE_UDP, ADC_PROFILE_TECHNO):
+                            self._zones[z] = CMD_ARM
+                elif event_code == CMD_CONTROL_OFF:
                     for z in self.parts_zones.get(part_modbus, ()):
-                        self._zones[z] = CMD_ARM
-                elif event_code in (111, 112):
-                    for z in self.parts_zones.get(part_modbus, ()):
-                        self._zones[z] = event_code
+                        self._zones[z] = CMD_CONTROL_OFF
 
             if n_sh in self.zones_meta:
-                if event_code in (109, 242):
-                    self._zones[n_sh] = CMD_DISARM
-                elif event_code in (24, 241):
+                if event_code in (24, 241):
                     self._zones[n_sh] = CMD_ARM
-                elif event_code in (111, 112):
+                elif event_code in EVENT_NAMES:
                     self._zones[n_sh] = event_code
-                else:
-                    z_reg = await self._read_holding(OFFSET_ZONES + n_sh - 1, 1)
-                    if z_reg:
-                        decoded = self._decode_zone_reg(next(iter(z_reg)))
-                        if decoded not in (0, 251):
-                            self._zones[n_sh] = decoded
 
             if n_rl in self.relays_list:
-                r_bit = await self._read_coils(OFFSET_RELAYS + n_rl - 1, 1)
-                if r_bit:
-                    self._relays[n_rl] = bool(next(iter(r_bit)))
+                if event_code in (113, 137):
+                    self._relays[n_rl] = True
+                elif event_code == 114:
+                    self._relays[n_rl] = False
+                else:
+                    r_bit = await self._read_coils(OFFSET_RELAYS + n_rl - 1, 1)
+                    if r_bit:
+                        self._relays[n_rl] = bool(next(iter(r_bit)))
 
-    def _is_zone_cmd_confirmed(self, decoded: int, cmd: int) -> bool:
+    def _effective_cmd_for_zone(self, n_sh: int, cmd: int) -> int:
+        """Для УДП-513АМ и технологических ШС отправляем 'Включить (111)', для ДИП и ИПР — 'Взять (24)'."""
+        if cmd == CMD_ARM and self.zone_profiles.get(n_sh) in (ADC_PROFILE_UDP, ADC_PROFILE_TECHNO):
+            return CMD_CONTROL_ON
+        return cmd
+
+    def _is_zone_cmd_confirmed(self, decoded: int, effective_cmd: int) -> bool:
         if decoded in (0, 251):
             return False
-        if cmd == CMD_CONTROL_OFF:
+        if effective_cmd == CMD_CONTROL_OFF:
             return decoded == CMD_CONTROL_OFF
-        if cmd == CMD_CONTROL_ON:
-            return decoded != CMD_CONTROL_OFF
-        if cmd == CMD_DISARM:
-            return decoded in (109, 117, 119)
-        if cmd == CMD_ARM:
+        if effective_cmd == CMD_CONTROL_ON:
+            return decoded in (10, 35, 72, 78, 80, 83, 111, 158)
+        if effective_cmd == CMD_ARM:
             return decoded in (23, 24)
         return True
 
     async def _send_and_verify_zones(self, zones: list[int], cmd: int):
-        for z in zones:
-            confirmed = False
-            for _attempt in range(3):
-                await self._write_with_retry(OFFSET_ZONES + z - 1, cmd)
-                for _poll in range(14):
-                    await asyncio.sleep(0.25)
+        """Поочерёдная отправка с выдержкой под буфер С2000-ПП и реальной проверкой статуса."""
+        pending = set(zones)
+        for attempt in range(4):
+            if not pending:
+                break
+
+            # Если на 1-й попытке какая-то зона не успела, увеличиваем паузу между командами
+            pacing = CMD_PACING_DELAY if attempt == 0 else CMD_PACING_DELAY * 1.5
+
+            for z in sorted(pending):
+                eff_cmd = self._effective_cmd_for_zone(z, cmd)
+                # Сначала проверим, вдруг зона уже перешла в нужное состояние
+                z_reg = await self._read_holding(OFFSET_ZONES + z - 1, 1)
+                if z_reg:
+                    decoded = self._decode_zone_reg(next(iter(z_reg)))
+                    if self._is_zone_cmd_confirmed(decoded, eff_cmd):
+                        self._zones[z] = decoded
+                        pending.remove(z)
+                        continue
+
+                await self._write_with_retry(OFFSET_ZONES + z - 1, eff_cmd)
+                await asyncio.sleep(pacing)
+
+            if not pending:
+                break
+
+            # Ждём отработки очереди на шине RS-485 Ориона и опрашиваем оставшиеся зоны
+            for _poll in range(10):
+                await asyncio.sleep(0.4)
+                for z in list(pending):
+                    eff_cmd = self._effective_cmd_for_zone(z, cmd)
                     z_reg = await self._read_holding(OFFSET_ZONES + z - 1, 1)
                     if z_reg:
                         decoded = self._decode_zone_reg(next(iter(z_reg)))
-                        if self._is_zone_cmd_confirmed(decoded, cmd):
+                        if self._is_zone_cmd_confirmed(decoded, eff_cmd):
                             self._zones[z] = decoded
-                            confirmed = True
-                            break
-                if confirmed:
+                            pending.remove(z)
+                if not pending:
                     break
 
-            if not confirmed:
-                self._zones[z] = cmd
+        # Если какие-то зоны так и не подтвердились — читаем их реальный статус, а не подделываем в UI
+        if pending:
+            _LOGGER.warning(
+                "Forion: зоны %s не подтвердили команду %s после 4 попыток",
+                sorted(pending),
+                cmd,
+            )
+            for z in sorted(pending):
+                z_reg = await self._read_holding(OFFSET_ZONES + z - 1, 1)
+                if z_reg:
+                    decoded = self._decode_zone_reg(next(iter(z_reg)))
+                    if decoded not in (0, 251):
+                        self._zones[z] = decoded
 
     async def async_send_part_command(self, part_modbus: int, cmd: int):
         part_zones = sorted(self.parts_zones.get(part_modbus, ()))
         self._busy_command = True
         try:
-            if cmd == CMD_ARM:
-                await self._send_and_verify_zones(part_zones, CMD_CONTROL_ON)
-                await self._send_and_verify_zones(part_zones, CMD_ARM)
-            else:
-                await self._send_and_verify_zones(part_zones, cmd)
-
+            if not self.part_to_zones:
+                await self._write_with_retry(OFFSET_PARTS + part_modbus - 1, cmd)
+                await asyncio.sleep(0.6)
+            await self._send_and_verify_zones(part_zones, cmd)
             self._parts[part_modbus] = cmd
         finally:
             self._busy_command = False
 
-        self.async_set_updated_data({
-            "zones": dict(self._zones),
-            "adc": dict(self._adc),
-            "parts": dict(self._parts),
-            "relays": dict(self._relays),
-            "last_event": self._last_event,
-        })
+        self.async_set_updated_data(self._build_snapshot())
 
     async def async_send_zone_command(self, n_sh: int, cmd: int):
         self._busy_command = True
         try:
-            if cmd == CMD_ARM:
-                await self._send_and_verify_zones([n_sh], CMD_CONTROL_ON)
             await self._send_and_verify_zones([n_sh], cmd)
         finally:
             self._busy_command = False
 
-        self.async_set_updated_data({
-            "zones": dict(self._zones),
-            "adc": dict(self._adc),
-            "parts": dict(self._parts),
-            "relays": dict(self._relays),
-            "last_event": self._last_event,
-        })
+        self.async_set_updated_data(self._build_snapshot())
 
     async def async_reset_part(self, part_modbus: int):
+        """Сброс тревоги раздела: последовательно Отключить (112) -> Взять/Включить."""
         part_zones = sorted(self.parts_zones.get(part_modbus, ()))
         self._busy_command = True
         try:
-            await self._send_and_verify_zones(part_zones, CMD_DISARM)
-            await self._send_and_verify_zones(part_zones, CMD_CONTROL_ON)
+            if not self.part_to_zones:
+                await self._write_with_retry(OFFSET_PARTS + part_modbus - 1, CMD_CONTROL_OFF)
+                await asyncio.sleep(0.6)
+            await self._send_and_verify_zones(part_zones, CMD_CONTROL_OFF)
+            await asyncio.sleep(RESET_PAUSE_SEC)
+            if not self.part_to_zones:
+                await self._write_with_retry(OFFSET_PARTS + part_modbus - 1, CMD_ARM)
+                await asyncio.sleep(0.6)
             await self._send_and_verify_zones(part_zones, CMD_ARM)
             self._parts[part_modbus] = CMD_ARM
         finally:
             self._busy_command = False
 
-        self.async_set_updated_data({
-            "zones": dict(self._zones),
-            "adc": dict(self._adc),
-            "parts": dict(self._parts),
-            "relays": dict(self._relays),
-            "last_event": self._last_event,
-        })
+        self.async_set_updated_data(self._build_snapshot())
 
     async def async_reset_zone(self, n_sh: int):
+        """Сброс тревоги зоны: последовательно Отключить (112) -> Взять/Включить."""
         self._busy_command = True
         try:
-            await self._send_and_verify_zones([n_sh], CMD_DISARM)
-            await self._send_and_verify_zones([n_sh], CMD_CONTROL_ON)
+            await self._send_and_verify_zones([n_sh], CMD_CONTROL_OFF)
+            await asyncio.sleep(RESET_PAUSE_SEC)
             await self._send_and_verify_zones([n_sh], CMD_ARM)
         finally:
             self._busy_command = False
 
-        self.async_set_updated_data({
-            "zones": dict(self._zones),
-            "adc": dict(self._adc),
-            "parts": dict(self._parts),
-            "relays": dict(self._relays),
-            "last_event": self._last_event,
-        })
+        self.async_set_updated_data(self._build_snapshot())
 
     async def async_set_relay(self, n_rl: int, state: bool):
         await self._write_coil(OFFSET_RELAYS + n_rl - 1, state)
