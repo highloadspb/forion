@@ -11,3 +11,8 @@
 # Исключаем кэш Python внутри forion
 __pycache__/
 *.py[cod]
+
+# Разрешаем пример шаблона расшифровки событий
+!/custom_templates/
+/custom_templates/*
+!/custom_templates/orion.jinja
