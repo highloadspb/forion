@@ -1,4 +1,4 @@
-{% macro decode_orion_event(raw_str) -%}
+{% macro decode_orion_event(raw_str,prefix='gostinaia_s2000_pp_no1') -%}
   {%- set parts = (raw_str | string).split(':') -%}
   {%- if parts | length >= 3 -%}
     {%- set code = parts[0] | int(0) -%}
@@ -227,6 +227,7 @@
         25: '11 корпус лит. Ж 3 этаж помещение 8'
       } -%}
 
+{#
       {%- set ev_name = codes.get(code, 'Событие ' ~ code) -%}
       {%- set part_name = partitions.get(part, 'Раздел ' ~ part) if part > 0 else '' -%}
       {%- set zone_name = 'Зона ' ~ zone if zone > 0 else '' -%}
@@ -236,6 +237,34 @@
       {%- if user > 0 -%}{%- set details = details ~ ', Польз.: ' ~ user -%}{%- endif -%}
 
       {{ ev_name }}{% if details %} {{ details }}{% endif %}
+#}
+      
+      
+      {%- set ev_name = codes.get(code, 'Событие ' ~ code) -%}
+      {%- set part_name = partitions.get(part, 'Раздел ' ~ part) if part > 0 else '' -%}
+
+      {# Получаем прибор/шлейф (например, 12/18) из атрибутов сенсора зоны #}
+      {%- set ns = namespace(zone_label='') -%}
+      {%- if zone > 0 -%}
+        {%- set z_entity = 'sensor.' ~ prefix ~ '_zona_' ~ zone ~ '_status' -%}
+        {%- set dev = state_attr(z_entity, 'orion_device') -%}
+        {%- set o_zone = state_attr(z_entity, 'orion_zone') -%}
+        {%- if dev is not none and o_zone is not none -%}
+          {%- set ns.zone_label = dev ~ '/' ~ o_zone -%}
+        {%- else -%}
+          {%- set ns.zone_label = 'Зона ' ~ zone -%}
+        {%- endif -%}
+      {%- endif -%}
+
+      {%- set chunks = [ev_name, part_name, ns.zone_label] | select('ne', '') | list -%}
+      {%- set result = chunks | join(' ') -%}
+      {%- if relay > 0 -%}{%- set result = result ~ ' Реле: ' ~ relay -%}{%- endif -%}
+      {%- if user > 0 -%}{%- set result = result ~ ' Польз.: ' ~ user -%}{%- endif -%}
+
+      {{ result }}      
+      
+      
+      
     {%- endif -%}
   {%- else -%}
     {{ raw_str }}
