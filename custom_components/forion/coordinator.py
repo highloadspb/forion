@@ -15,6 +15,7 @@ from .const import (
     DOMAIN,
     CONF_CONN_TYPE,
     CONN_SERIAL,
+    CONN_TCP,
     CONF_PORT,
     CONF_BAUDRATE,
     CONF_PARITY,
@@ -28,11 +29,11 @@ from .const import (
     ADC_PROFILE_RESISTANCE,
     ADC_PROFILE_TECHNO,
     ADC_PROFILE_DIP34,
-    ADC_PROFILE_IPR,
-    ADC_PROFILE_UDP,
     ADC_PROFILE_VOLTAGE,
     ADC_PROFILE_TEMP,
     ADC_PROFILE_HUMIDITY,
+    ADC_PROFILE_UDP,
+    ADC_PROFILE_IPR,
     REG_MAX_VALUES,
     REG_DEVICE_TYPE,
     REG_EVENT_COUNT,
@@ -47,20 +48,21 @@ from .const import (
     EVENT_NAMES,
     EVENT_PRIORITY,
     CMD_ARM,
-    CMD_CONTROL_ON,
     CMD_CONTROL_OFF,
 )
 
 _LOGGER = logging.getLogger(__name__)
 logging.getLogger("pymodbus").setLevel(logging.CRITICAL)
 
-STEP_DELAY = 0.03
-CMD_PACING_DELAY = 0.45   # Пауза между командами в С2000-ПП, чтобы не переполнять очередь RS-485
+STEP_DELAY = 0.04
 ADC_POLL_INTERVAL = 600.0
 FULL_SYNC_INTERVAL = 300.0
+CMD_PACING_DELAY = 0.75
 RESET_PAUSE_SEC = 1.5
+CMD_CONTROL_ON = 111
 
-NO_ADC_PROFILES = {ADC_PROFILE_NONE, ADC_PROFILE_IPR, ADC_PROFILE_UDP}
+NO_ADC_PROFILES = {ADC_PROFILE_NONE, ADC_PROFILE_UDP, ADC_PROFILE_IPR}
+ENABLE_INSTEAD_OF_ARM_PROFILES = {ADC_PROFILE_UDP, ADC_PROFILE_TECHNO}
 
 
 def _group_contiguous(numbers: list[int], max_gap: int = 8, max_span: int = 64) -> list[tuple[int, int]]:
@@ -80,7 +82,7 @@ def _group_contiguous(numbers: list[int], max_gap: int = 8, max_span: int = 64) 
 
 
 class ForionCoordinator(DataUpdateCoordinator):
-    """Оптимизированный координатор С2000-ПП с защитой очереди команд RS-485."""
+    """Оптимизированный координатор С2000-ПП с гарантированным подтверждением команд и блочным опросом."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry):
         config = dict(entry.data)
@@ -424,11 +426,11 @@ class ForionCoordinator(DataUpdateCoordinator):
                 return modbus_idx
         return None
 
-    async def _write_with_retry(self, address: int, value: int, attempts: int = 6) -> bool:
+    async def _write_with_retry(self, address: int, value: int, attempts: int = 8) -> bool:
         for _ in range(attempts):
             if await self._write_holding(address, value):
                 return True
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.35)
         return False
 
     async def _process_events(self, max_batch: int):
@@ -470,8 +472,10 @@ class ForionCoordinator(DataUpdateCoordinator):
 
             part_modbus = self._resolve_modbus_part(n_part)
             part_orion = self.parts_map.get(part_modbus, n_part) if part_modbus else n_part
-            text = EVENT_NAMES.get(event_code, f"Событие {event_code}")
-            msg = f"{text} | Раздел: {part_orion}, Зона: {n_sh}, Реле: {n_rl}, Польз.: {n_user}"
+# aallmm
+#            text = EVENT_NAMES.get(event_code, f"Событие {event_code}")
+#            msg = f"{text} | Раздел: {part_orion}, Зона: {n_sh}, Реле: {n_rl}, Польз.: {n_user}"
+            msg = f"{event_code}:{part_orion}:{n_sh}:{n_rl}:{n_user}"
             self._last_event = msg
 
             dedup_key = f"{event_code}_{part_orion}_{n_sh}_{n_rl}"
@@ -486,13 +490,15 @@ class ForionCoordinator(DataUpdateCoordinator):
 
             if part_modbus is not None:
                 self._parts[part_modbus] = event_code
-                if event_code in (24, 241):
+                if event_code in (109, 242):
                     for z in self.parts_zones.get(part_modbus, ()):
-                        if self.zone_profiles.get(z) not in (ADC_PROFILE_UDP, ADC_PROFILE_TECHNO):
-                            self._zones[z] = CMD_ARM
-                elif event_code == CMD_CONTROL_OFF:
+                        self._zones[z] = event_code
+                elif event_code in (24, 241):
                     for z in self.parts_zones.get(part_modbus, ()):
-                        self._zones[z] = CMD_CONTROL_OFF
+                        self._zones[z] = CMD_ARM
+                elif event_code in (111, 112):
+                    for z in self.parts_zones.get(part_modbus, ()):
+                        self._zones[z] = event_code
 
             if n_sh in self.zones_meta:
                 if event_code in (24, 241):
@@ -510,85 +516,103 @@ class ForionCoordinator(DataUpdateCoordinator):
                     if r_bit:
                         self._relays[n_rl] = bool(next(iter(r_bit)))
 
-    def _effective_cmd_for_zone(self, n_sh: int, cmd: int) -> int:
-        """Для УДП-513АМ и технологических ШС отправляем 'Включить (111)', для ДИП и ИПР — 'Взять (24)'."""
-        if cmd == CMD_ARM and self.zone_profiles.get(n_sh) in (ADC_PROFILE_UDP, ADC_PROFILE_TECHNO):
-            return CMD_CONTROL_ON
+    def _effective_zone_cmd(self, n_sh: int, cmd: int) -> int:
+        if cmd == CMD_ARM:
+            profile = self.zone_profiles.get(n_sh, ADC_PROFILE_NONE)
+            if profile in ENABLE_INSTEAD_OF_ARM_PROFILES:
+                return CMD_CONTROL_ON
         return cmd
 
-    def _is_zone_cmd_confirmed(self, decoded: int, effective_cmd: int) -> bool:
+    def _is_zone_cmd_confirmed(self, n_sh: int, decoded: int, effective_cmd: int) -> bool:
         if decoded in (0, 251):
             return False
         if effective_cmd == CMD_CONTROL_OFF:
             return decoded == CMD_CONTROL_OFF
         if effective_cmd == CMD_CONTROL_ON:
-            return decoded in (10, 35, 72, 78, 80, 83, 111, 158)
+            return decoded in (10, 24, 35, 72, 78, 80, 83, 111, 158)
         if effective_cmd == CMD_ARM:
-            return decoded in (23, 24)
+            # Код 23 ("Идёт взятие") не считаем финалом — ждём завершения взятия (24) или переход в норму
+            return decoded in (10, 24, 35, 72, 78, 80, 83, 111, 158)
         return True
 
+    async def _refresh_zones_block(self, zones: list[int]):
+        """Быстрое чтение актуального состояния указанного списка зон по блокам."""
+        for start_sh, count in _group_contiguous(zones, max_gap=8, max_span=64):
+            regs = await self._read_holding(OFFSET_ZONES + start_sh - 1, count)
+            if regs and len(regs) >= count:
+                for offset, raw in enumerate(regs):
+                    n_sh = start_sh + offset
+                    if n_sh in self.zones_meta:
+                        decoded = self._decode_zone_reg(raw)
+                        if decoded not in (0, 251):
+                            self._zones[n_sh] = decoded
+            else:
+                for offset in range(count):
+                    n_sh = start_sh + offset
+                    if n_sh in self.zones_meta:
+                        z_reg = await self._read_holding(OFFSET_ZONES + n_sh - 1, 1)
+                        if z_reg:
+                            decoded = self._decode_zone_reg(next(iter(z_reg)))
+                            if decoded not in (0, 251):
+                                self._zones[n_sh] = decoded
+
     async def _send_and_verify_zones(self, zones: list[int], cmd: int):
-        """Поочерёдная отправка с выдержкой под буфер С2000-ПП и реальной проверкой статуса."""
+        """
+        Отправляет команду по всем зонам с выдержкой для буфера С2000-ПП и проверяет подтверждение.
+        При первом проходе посылает команду каждой зоне безусловно, затем добивает неподтверждённые.
+        """
+        if not zones:
+            return
+
+        target_cmds = {z: self._effective_zone_cmd(z, cmd) for z in zones}
         pending = set(zones)
+
         for attempt in range(4):
             if not pending:
                 break
 
-            # Если на 1-й попытке какая-то зона не успела, увеличиваем паузу между командами
-            pacing = CMD_PACING_DELAY if attempt == 0 else CMD_PACING_DELAY * 1.5
-
+            pacing = CMD_PACING_DELAY * (1.0 + 0.4 * attempt)
             for z in sorted(pending):
-                eff_cmd = self._effective_cmd_for_zone(z, cmd)
-                # Сначала проверим, вдруг зона уже перешла в нужное состояние
-                z_reg = await self._read_holding(OFFSET_ZONES + z - 1, 1)
-                if z_reg:
-                    decoded = self._decode_zone_reg(next(iter(z_reg)))
-                    if self._is_zone_cmd_confirmed(decoded, eff_cmd):
-                        self._zones[z] = decoded
-                        pending.remove(z)
-                        continue
-
-                await self._write_with_retry(OFFSET_ZONES + z - 1, eff_cmd)
-                await asyncio.sleep(pacing)
-
-            if not pending:
-                break
-
-            # Ждём отработки очереди на шине RS-485 Ориона и опрашиваем оставшиеся зоны
-            for _poll in range(10):
-                await asyncio.sleep(0.4)
-                for z in list(pending):
-                    eff_cmd = self._effective_cmd_for_zone(z, cmd)
+                # Начиная со 2-й попытки сначала проверяем, не дошла ли предыдущая команда с задержкой
+                if attempt > 0:
                     z_reg = await self._read_holding(OFFSET_ZONES + z - 1, 1)
                     if z_reg:
                         decoded = self._decode_zone_reg(next(iter(z_reg)))
-                        if self._is_zone_cmd_confirmed(decoded, eff_cmd):
+                        if self._is_zone_cmd_confirmed(z, decoded, target_cmds[z]):
                             self._zones[z] = decoded
                             pending.remove(z)
+                            continue
+
+                await self._write_with_retry(OFFSET_ZONES + z - 1, target_cmds[z])
+                await asyncio.sleep(pacing)
+
+            # Ждём отработки команд на шине ДПЛС/RS-485 и проверяем подтверждение по всем зонам
+            for _poll in range(12):
                 if not pending:
                     break
+                await asyncio.sleep(0.6)
+                await self._refresh_zones_block(list(pending))
+                for z in list(pending):
+                    decoded = self._zones.get(z, 0)
+                    if self._is_zone_cmd_confirmed(z, decoded, target_cmds[z]):
+                        pending.remove(z)
 
-        # Если какие-то зоны так и не подтвердились — читаем их реальный статус, а не подделываем в UI
         if pending:
+            await self._refresh_zones_block(list(pending))
             _LOGGER.warning(
-                "Forion: зоны %s не подтвердили команду %s после 4 попыток",
+                "Forion (%s): зоны %s не подтвердили команду %s (текущие коды: %s)",
+                self.name,
                 sorted(pending),
                 cmd,
+                {z: self._zones.get(z) for z in sorted(pending)},
             )
-            for z in sorted(pending):
-                z_reg = await self._read_holding(OFFSET_ZONES + z - 1, 1)
-                if z_reg:
-                    decoded = self._decode_zone_reg(next(iter(z_reg)))
-                    if decoded not in (0, 251):
-                        self._zones[z] = decoded
 
     async def async_send_part_command(self, part_modbus: int, cmd: int):
         part_zones = sorted(self.parts_zones.get(part_modbus, ()))
         self._busy_command = True
         try:
-            if not self.part_to_zones:
-                await self._write_with_retry(OFFSET_PARTS + part_modbus - 1, cmd)
-                await asyncio.sleep(0.6)
+            # Для многодатчиковых разделов всегда идём позонно: общий регистр раздела 44096+
+            # в С2000-ПП при постановке 5+ датчиков часто переполняет внутреннюю очередь Ориона
             await self._send_and_verify_zones(part_zones, cmd)
             self._parts[part_modbus] = cmd
         finally:
@@ -606,18 +630,11 @@ class ForionCoordinator(DataUpdateCoordinator):
         self.async_set_updated_data(self._build_snapshot())
 
     async def async_reset_part(self, part_modbus: int):
-        """Сброс тревоги раздела: последовательно Отключить (112) -> Взять/Включить."""
         part_zones = sorted(self.parts_zones.get(part_modbus, ()))
         self._busy_command = True
         try:
-            if not self.part_to_zones:
-                await self._write_with_retry(OFFSET_PARTS + part_modbus - 1, CMD_CONTROL_OFF)
-                await asyncio.sleep(0.6)
             await self._send_and_verify_zones(part_zones, CMD_CONTROL_OFF)
             await asyncio.sleep(RESET_PAUSE_SEC)
-            if not self.part_to_zones:
-                await self._write_with_retry(OFFSET_PARTS + part_modbus - 1, CMD_ARM)
-                await asyncio.sleep(0.6)
             await self._send_and_verify_zones(part_zones, CMD_ARM)
             self._parts[part_modbus] = CMD_ARM
         finally:
@@ -626,7 +643,6 @@ class ForionCoordinator(DataUpdateCoordinator):
         self.async_set_updated_data(self._build_snapshot())
 
     async def async_reset_zone(self, n_sh: int):
-        """Сброс тревоги зоны: последовательно Отключить (112) -> Взять/Включить."""
         self._busy_command = True
         try:
             await self._send_and_verify_zones([n_sh], CMD_CONTROL_OFF)
@@ -639,8 +655,8 @@ class ForionCoordinator(DataUpdateCoordinator):
 
     async def async_set_relay(self, n_rl: int, state: bool):
         await self._write_coil(OFFSET_RELAYS + n_rl - 1, state)
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.35)
         r_bit = await self._read_coils(OFFSET_RELAYS + n_rl - 1, 1)
         if r_bit:
             self._relays[n_rl] = bool(next(iter(r_bit)))
-        await self.async_request_refresh()
+        self.async_set_updated_data(self._build_snapshot())

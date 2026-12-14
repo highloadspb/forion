@@ -1,6 +1,13 @@
+# Игнорируем вообще всё в /homeassistant по умолчанию
+/*
+
+# Разрешаем только файлы самого репозитория и папку нашей интеграции
+!/README.md
+!/.gitignore
+!/custom_components/
+/custom_components/*
+!/custom_components/forion/
+
+# Исключаем кэш Python внутри forion
 __pycache__/
-*.pyc
-*.log
-.env
-options.json
-secrets.yaml
+*.py[cod]
