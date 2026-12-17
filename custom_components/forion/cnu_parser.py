@@ -66,7 +66,6 @@ def parse_cnu_text(content: str) -> dict:
 
     zones: dict[int, dict] = {}
     parts_zones: dict[int, list[int]] = {}
-    adc_zones: list[int] = []
 
     for n_sh in range(1, 513):
         base = 507 + n_sh * 5
@@ -83,8 +82,6 @@ def parse_cnu_text(content: str) -> dict:
                 "type": sh_type,
             }
             parts_zones.setdefault(part, []).append(n_sh)
-            if sh_type == 6:
-                adc_zones.append(n_sh)
 
     relays: list[int] = []
     for n_rl in range(1, 256):
@@ -112,7 +109,6 @@ def parse_cnu_text(content: str) -> dict:
         "slave_id": slave_id,
         "auto_adc": auto_adc,
         "zones": zones,               # {n_sh (1..512): {"dev", "num", "part", "type"}}
-        "adc_zones": adc_zones,       # [n_sh, ...] (шлейфы типа 6)
         "parts": parts,               # {n_part_modbus (1..64): n_part_orion}
         "parts_zones": parts_zones,   # {n_part_modbus: [n_sh, ...]}
         "relays": relays,             # [n_rl (1..255), ...]

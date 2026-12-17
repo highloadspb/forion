@@ -24,11 +24,11 @@ from .const import (
     ADC_PROFILE_VOLTAGE,
     ADC_PROFILE_TEMP,
     ADC_PROFILE_HUMIDITY,
+    NO_ADC_PROFILES,
+    ARMED_OR_ACTIVE_CODES,
 )
 
 PART_DEBOUNCE_SEC = 1.5
-NO_ADC_PROFILES = {ADC_PROFILE_NONE, ADC_PROFILE_IPR, ADC_PROFILE_UDP}
-ARMED_OR_ACTIVE_CODES = {10, 23, 24, 35, 72, 78, 80, 83, 111, 158}
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -193,13 +193,15 @@ class ForionPartStatusSensor(CoordinatorEntity, SensorEntity):
 
 
 class ForionZoneAdcSensor(CoordinatorEntity, SensorEntity):
-    """Аналоговый/цифровой датчик зоны."""
+    """Аналоговый/цифровой датчик зоны с фильтром дребезга (гистерезисом)."""
 
     _attr_state_class = SensorStateClass.MEASUREMENT
 
     def __init__(self, coordinator, entry_id: str, n_sh: int, profile: str):
         super().__init__(coordinator)
         self._n_sh = n_sh
+        self._profile = profile
+        self._last_reported: float | int | None = None
         self._attr_unique_id = f"{entry_id}_zone_adc_{n_sh}"
         self._attr_device_info = coordinator.device_info
 
@@ -228,7 +230,18 @@ class ForionZoneAdcSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def native_value(self):
-        return (self.coordinator.data or {}).get("adc", {}).get(self._n_sh)
+        val = (self.coordinator.data or {}).get("adc", {}).get(self._n_sh)
+        if val is None:
+            return None
+        if self._last_reported is None:
+            self._last_reported = val
+            return val
+        threshold = 2 if self._profile == ADC_PROFILE_DIP34 else (
+            0.2 if self._profile in (ADC_PROFILE_RESISTANCE, ADC_PROFILE_TECHNO) else 0.5
+        )
+        if abs(val - self._last_reported) >= threshold:
+            self._last_reported = val
+        return self._last_reported
 
 
 class ForionZoneStatusSensor(CoordinatorEntity, SensorEntity):

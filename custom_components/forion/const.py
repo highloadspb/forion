@@ -12,8 +12,6 @@ CONF_TCP_PORT = "tcp_port"
 CONF_SLAVE_ID = "slave_id"
 CONF_CNU_FILE = "cnu_file"
 CONF_PARSED_CNU = "parsed_cnu"
-CONF_ADC_SCALE = "adc_scale"
-CONF_PART_TO_ZONES = "part_to_zones"
 CONF_ZONE_PROFILES = "zone_profiles"
 
 ADC_PROFILE_NONE = "none"
@@ -38,7 +36,6 @@ ADC_PROFILES_LABELS = {
     ADC_PROFILE_HUMIDITY: "Датчик влажности (влажность, %)",
 }
 
-REG_MASTER_SLAVE = 8
 REG_MAX_VALUES = 46144
 REG_DEVICE_TYPE = 46152
 REG_EVENT_COUNT = 46162
@@ -51,7 +48,6 @@ REG_GET_ADC_VAL = 46328
 OFFSET_RELAYS = 10000
 OFFSET_ADC = 30000
 OFFSET_ZONES = 40000
-OFFSET_PARTS = 44096
 
 # Рабочие команды управления зонами через регистры 40000+ С2000-ПП
 CMD_ARM = 24            # Взять (обычные пожарные/охранные ШС и ИПР)
@@ -73,23 +69,6 @@ TECHNO_THRESHOLD_NUM = {
     75: 4, 77: 4, 45: 4, 214: 4,
 }
 
-TECHNO_THRESHOLD_LABEL = {
-    35: "Порог 1 (Норма)",
-    72: "Порог 1 (Норма)",
-    78: "Порог 1 (Норма)",
-    117: "Порог 1 (Снят, норма)",
-    36: "Порог 2 (Нарушение 1)",
-    71: "Порог 2 (Понижение)",
-    74: "Порог 2 (Повышение)",
-    76: "Порог 2 (Повышение Т)",
-    119: "Порог 2 (Нарушен)",
-    38: "Порог 3 (Нарушение 2)",
-    75: "Порог 4 (Аварийное повышение)",
-    77: "Порог 4 (Аварийное понижение)",
-    45: "Порог 4 (Обрыв ШС)",
-    214: "Порог 4 (КЗ ШС)",
-}
-
 FAULT_CODES = {
     0, 2, 4, 17, 41, 42, 45, 46, 75, 77, 82, 90,
     121, 122, 126, 135, 138, 149, 155, 165, 166,
@@ -99,6 +78,11 @@ FAULT_CODES = {
 }
 
 DISARMED_STATES = {109, 112, 117, 119}
+NO_ADC_PROFILES = {ADC_PROFILE_NONE, ADC_PROFILE_UDP, ADC_PROFILE_IPR}
+ENABLE_INSTEAD_OF_ARM_PROFILES = {ADC_PROFILE_UDP, ADC_PROFILE_TECHNO}
+ARMED_OR_ACTIVE_CODES = {10, 23, 24, 35, 72, 78, 80, 83, 111, 158}
+CONF_POLL_INTERVAL = "poll_interval"
+DEFAULT_POLL_INTERVAL = 2.5
 
 EVENT_NAMES = {
     0: "Нет данных",

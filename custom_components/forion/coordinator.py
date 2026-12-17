@@ -23,7 +23,6 @@ from .const import (
     CONF_TCP_PORT,
     CONF_SLAVE_ID,
     CONF_PARSED_CNU,
-    CONF_PART_TO_ZONES,
     CONF_ZONE_PROFILES,
     ADC_PROFILE_NONE,
     ADC_PROFILE_RESISTANCE,
@@ -44,11 +43,16 @@ from .const import (
     OFFSET_RELAYS,
     OFFSET_ADC,
     OFFSET_ZONES,
-    OFFSET_PARTS,
     EVENT_NAMES,
     EVENT_PRIORITY,
     CMD_ARM,
+    CMD_CONTROL_ON,
     CMD_CONTROL_OFF,
+    NO_ADC_PROFILES,
+    ENABLE_INSTEAD_OF_ARM_PROFILES,
+    ARMED_OR_ACTIVE_CODES,
+    CONF_POLL_INTERVAL,
+    DEFAULT_POLL_INTERVAL,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -59,10 +63,6 @@ ADC_POLL_INTERVAL = 600.0
 FULL_SYNC_INTERVAL = 300.0
 CMD_PACING_DELAY = 0.75
 RESET_PAUSE_SEC = 1.5
-CMD_CONTROL_ON = 111
-
-NO_ADC_PROFILES = {ADC_PROFILE_NONE, ADC_PROFILE_UDP, ADC_PROFILE_IPR}
-ENABLE_INSTEAD_OF_ARM_PROFILES = {ADC_PROFILE_UDP, ADC_PROFILE_TECHNO}
 
 
 def _group_contiguous(numbers: list[int], max_gap: int = 8, max_span: int = 64) -> list[tuple[int, int]]:
@@ -91,13 +91,10 @@ class ForionCoordinator(DataUpdateCoordinator):
             hass,
             _LOGGER,
             name=config[CONF_NAME],
-            update_interval=timedelta(milliseconds=1500),
+            update_interval=timedelta(seconds=float(options.get(CONF_POLL_INTERVAL, config.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL)))),
         )
         self.entry_id = entry.entry_id
         self.slave_id = config[CONF_SLAVE_ID]
-        self.part_to_zones: bool = bool(
-            options.get(CONF_PART_TO_ZONES, config.get(CONF_PART_TO_ZONES, True))
-        )
 
         cnu = config.get(CONF_PARSED_CNU, {})
         self.auto_adc: bool = bool(cnu.get("auto_adc", True))
@@ -288,24 +285,7 @@ class ForionCoordinator(DataUpdateCoordinator):
                         self._adc[n_sh] = val
 
     async def _poll_zones_and_relays(self):
-        for start_sh, count in self._zone_ranges:
-            regs = await self._read_holding(OFFSET_ZONES + start_sh - 1, count)
-            if regs and len(regs) >= count:
-                for offset, raw in enumerate(regs):
-                    n_sh = start_sh + offset
-                    if n_sh in self.zones_meta:
-                        decoded = self._decode_zone_reg(raw)
-                        if decoded not in (0, 251):
-                            self._zones[n_sh] = decoded
-            else:
-                for offset in range(count):
-                    n_sh = start_sh + offset
-                    if n_sh in self.zones_meta:
-                        z_reg = await self._read_holding(OFFSET_ZONES + n_sh - 1, 1)
-                        if z_reg:
-                            decoded = self._decode_zone_reg(next(iter(z_reg)))
-                            if decoded not in (0, 251):
-                                self._zones[n_sh] = decoded
+        await self._read_zones_by_ranges(self._zone_ranges)
 
         for start_rl, count in self._relay_ranges:
             bits = await self._read_coils(OFFSET_RELAYS + start_rl - 1, count)
@@ -472,9 +452,6 @@ class ForionCoordinator(DataUpdateCoordinator):
 
             part_modbus = self._resolve_modbus_part(n_part)
             part_orion = self.parts_map.get(part_modbus, n_part) if part_modbus else n_part
-# aallmm
-#            text = EVENT_NAMES.get(event_code, f"Событие {event_code}")
-#            msg = f"{text} | Раздел: {part_orion}, Зона: {n_sh}, Реле: {n_rl}, Польз.: {n_user}"
             msg = f"{event_code}:{part_orion}:{n_sh}:{n_rl}:{n_user}"
             self._last_event = msg
 
@@ -528,16 +505,13 @@ class ForionCoordinator(DataUpdateCoordinator):
             return False
         if effective_cmd == CMD_CONTROL_OFF:
             return decoded == CMD_CONTROL_OFF
-        if effective_cmd == CMD_CONTROL_ON:
-            return decoded in (10, 24, 35, 72, 78, 80, 83, 111, 158)
-        if effective_cmd == CMD_ARM:
-            # Код 23 ("Идёт взятие") не считаем финалом — ждём завершения взятия (24) или переход в норму
-            return decoded in (10, 24, 35, 72, 78, 80, 83, 111, 158)
+        if effective_cmd in (CMD_CONTROL_ON, CMD_ARM):
+            # Код 23 ("Идёт взятие") не считаем финалом — ждём завершения (24) или переход в норму
+            return decoded in (ARMED_OR_ACTIVE_CODES - {23})
         return True
 
-    async def _refresh_zones_block(self, zones: list[int]):
-        """Быстрое чтение актуального состояния указанного списка зон по блокам."""
-        for start_sh, count in _group_contiguous(zones, max_gap=8, max_span=64):
+    async def _read_zones_by_ranges(self, ranges: list[tuple[int, int]]):
+        for start_sh, count in ranges:
             regs = await self._read_holding(OFFSET_ZONES + start_sh - 1, count)
             if regs and len(regs) >= count:
                 for offset, raw in enumerate(regs):
@@ -555,6 +529,10 @@ class ForionCoordinator(DataUpdateCoordinator):
                             decoded = self._decode_zone_reg(next(iter(z_reg)))
                             if decoded not in (0, 251):
                                 self._zones[n_sh] = decoded
+
+    async def _refresh_zones_block(self, zones: list[int]):
+        """Быстрое чтение актуального состояния указанного списка зон по блокам."""
+        await self._read_zones_by_ranges(_group_contiguous(zones, max_gap=8, max_span=64))
 
     async def _send_and_verify_zones(self, zones: list[int], cmd: int):
         """

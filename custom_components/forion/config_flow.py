@@ -24,7 +24,8 @@ from .const import (
     CONF_SLAVE_ID,
     CONF_CNU_FILE,
     CONF_PARSED_CNU,
-    CONF_PART_TO_ZONES,
+    CONF_POLL_INTERVAL,
+    DEFAULT_POLL_INTERVAL,
     CONF_ZONE_PROFILES,
     ADC_PROFILE_NONE,
     ADC_PROFILE_DIP34,
@@ -179,7 +180,9 @@ class ForionConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 vol.Required(CONF_SLAVE_ID, default=default_addr): vol.All(
                     int, vol.Range(min=1, max=247)
                 ),
-                vol.Required(CONF_PART_TO_ZONES, default=True): bool,
+                vol.Required(CONF_POLL_INTERVAL, default=DEFAULT_POLL_INTERVAL): vol.All(
+                    vol.Coerce(float), vol.Range(min=1.0, max=30.0)
+                ),
             }
         )
         return self.async_show_form(step_id="serial", data_schema=schema, errors=errors)
@@ -201,7 +204,9 @@ class ForionConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 vol.Required(CONF_SLAVE_ID, default=default_addr): vol.All(
                     int, vol.Range(min=1, max=247)
                 ),
-                vol.Required(CONF_PART_TO_ZONES, default=True): bool,
+                vol.Required(CONF_POLL_INTERVAL, default=DEFAULT_POLL_INTERVAL): vol.All(
+                    vol.Coerce(float), vol.Range(min=1.0, max=30.0)
+                ),
             }
         )
         return self.async_show_form(step_id="tcp", data_schema=schema, errors=errors)
@@ -247,13 +252,13 @@ class ForionOptionsFlowHandler(config_entries.OptionsFlow):
             **self._entry.data.get(CONF_ZONE_PROFILES, {}),
             **self._entry.options.get(CONF_ZONE_PROFILES, {}),
         }
-        cur_part_to_zones = self._entry.options.get(
-            CONF_PART_TO_ZONES, self._entry.data.get(CONF_PART_TO_ZONES, True)
-        )
+        cur_poll = float(self._entry.options.get(
+            CONF_POLL_INTERVAL, self._entry.data.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL)
+        ))
 
         if user_input is not None:
             uploaded_cnu = user_input.pop(CONF_CNU_FILE, None)
-            part_mode = user_input.pop(CONF_PART_TO_ZONES)
+            poll_val = user_input.pop(CONF_POLL_INTERVAL)
 
             if uploaded_cnu:
                 try:
@@ -275,7 +280,7 @@ class ForionOptionsFlowHandler(config_entries.OptionsFlow):
                     return self.async_create_entry(
                         title="",
                         data={
-                            CONF_PART_TO_ZONES: part_mode,
+                            CONF_POLL_INTERVAL: poll_val,
                             CONF_ZONE_PROFILES: merged_profiles,
                         },
                     )
@@ -286,7 +291,7 @@ class ForionOptionsFlowHandler(config_entries.OptionsFlow):
                 return self.async_create_entry(
                     title="",
                     data={
-                        CONF_PART_TO_ZONES: part_mode,
+                        CONF_POLL_INTERVAL: poll_val,
                         CONF_ZONE_PROFILES: user_input,
                     },
                 )
@@ -295,7 +300,9 @@ class ForionOptionsFlowHandler(config_entries.OptionsFlow):
             vol.Optional(CONF_CNU_FILE): FileSelector(
                 FileSelectorConfig(accept=".cnu,.CNU")
             ),
-            vol.Required(CONF_PART_TO_ZONES, default=cur_part_to_zones): bool,
+            vol.Required(CONF_POLL_INTERVAL, default=cur_poll): vol.All(
+                vol.Coerce(float), vol.Range(min=1.0, max=30.0)
+            ),
         }
         for k in sorted(zones.keys(), key=int):
             fields[vol.Required(str(k), default=saved_profiles.get(str(k), ADC_PROFILE_NONE))] = vol.In(
